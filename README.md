@@ -2,37 +2,36 @@
 
 A CLI tool to browse and query the complete [Hacker News](https://news.ycombinator.com/) archive (2006–present) directly from [open-index/hacker-news](https://huggingface.co/datasets/open-index/hacker-news) via [DuckDB](https://duckdb.org/). No data downloads needed — queries run against remote Parquet files using HTTP range requests.
 
-## Install
+## Prerequisites
 
-### Homebrew (macOS / Linux)
+**[DuckDB CLI](https://duckdb.org/docs/installation/) is required.** The script calls the `duckdb` binary directly — no Python packages needed.
 
 ```sh
+# macOS / Linux
 brew install duckdb
+
+# or see https://duckdb.org/docs/installation/ for other platforms
+```
+
+## Install
+
+Download the script to anywhere in your `PATH`:
+
+```sh
+# Example: ~/.local/bin (create it if needed)
+mkdir -p ~/.local/bin
 curl -fsSL https://raw.githubusercontent.com/dacapoday/hn/main/hn -o ~/.local/bin/hn
 chmod +x ~/.local/bin/hn
 ```
 
-Make sure `~/.local/bin` is in your `PATH`:
-
-```sh
-# Add to ~/.zshrc or ~/.bashrc
-export PATH="$HOME/.local/bin:$PATH"
-```
-
-### From source
+Or clone and copy:
 
 ```sh
 git clone https://github.com/dacapoday/hn.git
-cd hn
-cp hn ~/.local/bin/hn
+cp hn/hn ~/.local/bin/   # or anywhere in your PATH
 ```
 
-### Requirements
-
-- Python 3.8+
-- [DuckDB CLI](https://duckdb.org/docs/installation/) (`brew install duckdb`)
-
-No pip packages required. The script calls the `duckdb` binary directly.
+> **Tip:** If `~/.local/bin` isn't in your `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile.
 
 ## Usage
 
@@ -108,26 +107,9 @@ hn sql "SELECT title, score FROM hn_2024 WHERE lower(title) LIKE '%rust%' ORDER 
 The [open-index/hacker-news](https://huggingface.co/datasets/open-index/hacker-news) dataset organizes ~47M items as:
 
 ```
-data/YYYY/YYYY-MM.parquet     monthly archives (regenerated daily at UTC midnight)
+data/YYYY/YYYY-MM.parquet        monthly archives (regenerated daily at UTC midnight)
 today/YYYY/MM/DD/HH/MM.parquet   5-minute live blocks
 ```
-
-### Smart source selection
-
-Different commands read different subsets to minimize network I/O:
-
-| Command | Source | Reason |
-|---------|--------|--------|
-| `top` | Current month + today's blocks | Needs freshness, small range |
-| `view` | Current year | Post and comments in same year |
-| `trend` | Specified year or full scan | Aggregate across time |
-| `sql` | User decides via aliases | Full flexibility |
-
-`source_for_hours()` automatically includes the previous month's file when the time window crosses a month boundary. Windows > 31 days fall back to a full scan.
-
-### Fallback mechanism
-
-The `today/` live blocks may not exist yet (e.g. right after midnight UTC). `hn top` constructs two SQL variants — with and without today's blocks — and tries them in order via `run_trying()`. Data-source errors (HTTP 404, missing files) trigger the next fallback; real errors (syntax, etc.) fail immediately with the original message.
 
 ### Topic trends
 
