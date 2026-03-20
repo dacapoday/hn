@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""
+hn - Hacker News Explorer CLI
+
+Query the complete Hacker News archive (2006-present) directly from
+Hugging Face via DuckDB. No downloads needed.
+
+Data: https://huggingface.co/datasets/open-index/hacker-news
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import textwrap
+from datetime import datetime, timezone, timedelta
+from functools import lru_cache
+
+# ── Config ────────────────────────────────────────────────────────────
+
+HF = "hf://datasets/open-index/hacker-news"
+
+TOPICS = {
+    "AI/LLM":      "ai |artificial intelligence|llm|gpt|claude|gemini|openai"
+                    "|anthropic|chatgpt|copilot|deep learning|machine learning|neural net",
+    "Rust":         "rust",
+    "Python":       "python",
+    "Go":           "golang|go ",
+    "JS/TS":        "javascript|typescript|node.js|deno|bun ",
+    "Java":         " java |java |kotlin|spring boot",
+    "C/C++":        " c++|c++| c |clang|gcc",
+    "Linux":        "linux|ubuntu|kernel",
+    "Apple":        "apple|iphone|ipad|macos|ios |swift",
+    "Google":       "google",
+    "Microsoft":    "microsoft|windows |azure",
+    "Open Source":  "open source|open-source",
+    "Crypto":       "crypto|bitcoin|blockchain|ethereum|web3",
+    "Security":     "security|vulnerability|hack |breach|cve-|malware|ransomware|zero-day",
+    "Startup":      "startup|y combinator|funding|series a|seed round|venture capital",
+    "Cloud":        "aws |cloud|kubernetes|docker|serverless",
+    "Database":     "postgres|mysql|sqlite|database|mongodb|redis|duckdb",
+}
+
+STRIP_HTML = (
+    "regexp_replace("
+    "replace(replace(replace(replace(replace("
+    "regexp_replace(text,'<[^>]*>','','g'),"
+    "'&amp;','&'),'&lt;','<'),'&gt;','>'),'&#x27;',''''),'&#x2F;','/'),"
+    "'&#\\d+;','','g')"
+)
+
+
+# ── SQL building blocks ──────────────────────────────────────────────
+
+def _parquet(pattern):
+    return f"read_parquet('{HF}/{pattern}')"
+
+
+def source_for_hours(hours):
+    """Return a list of parquet paths covering the given time window."""
+    now = datetime.now(timezone.utc)
+    if hours > 31 * 24:
+        return [_parquet("data/*/*.parquet")]
+
+    y, m, d = now.year, now.month, now.day
+    paths = [_parquet(f"data/{y}/{y}-{m:02d}.parquet")]
+
+    cutoff = now - timedelta(hours=hours)
+    if (cutoff.year, cutoff.month) != (y, m):
+        paths.insert(0, _parquet(f"data/{cutoff.year}/{cutoff.year}-{cutoff.month:02d}.parquet"))
+
+    paths.append(_parquet(f"today/{y}/{m:02d}/{d:02d}/*/*.parquet"))
+    return paths
+
+
+def source_expr(paths):
+    """Wrap path list into a read_parquet() expression."""
+    if len(paths) == 1:
+        return paths[0]
+    raw = [re.search(r"'(.+?)'", p).group(1) for p in paths]
+    quoted = ", ".join(f"'{r}'" for r in raw)
+    return f"read_parquet([{quoted}], union_by_name=true, hive_partitioning=false)"
+
+
+def yearly_source(year=None):
+    return _parquet(f"data/{year}/*.parquet") if year else _parquet("data/*/*.parquet")
+
+
+@lru_cache
+def topic_case_expr():
+    clauses = []
+    for topic, kws in TOPICS.items():
+        conds = " OR ".join(f"lower(title) LIKE '%{k}%'" for k in kws.split("|"))
+        clauses.append(f"WHEN {conds} THEN '{topic}'")
+    return "CASE " + " ".join(clauses) + " ELSE NULL END"
+
+
+def expand_aliases(sql):
+    sql = re.sub(r'\bhn_(\d{4})\b', lambda m: _parquet(f"data/{m.group(1)}/*.parquet"), sql)
+    sql = re.sub(r'\bhn_today\b',   _parquet("today/*/*/*/*.parquet"), sql)
+    sql = re.sub(r'\bhn\b(?!_)',     _parquet("data/*/*.parquet"), sql)
+    return sql
+
+
+# ── DuckDB runner ────────────────────────────────────────────────────
+
+class DuckDB:
+    """Thin wrapper around the duckdb CLI."""
+
+    # Patterns that indicate missing/unavailable data files
+    _DATA_ERRORS = re.compile(r'No files found|HTTP 404|HTTP GET error', re.IGNORECASE)
+
+    def __init__(self, fmt="-box"):
+        self.cmd = ["duckdb", fmt, "-cmd", "SET enable_progress_bar=false;"]
+        self.env = {**os.environ, "PAGER": ""}
+
+    @staticmethod
+    def _friendly_error(stderr):
+        """Convert DuckDB file-not-found errors to user-friendly messages."""
+        if 'No files found' in stderr:
+            return "error: data files not found for the requested range. Try a different -y year or -t window."
+        if 'HTTP 404' in stderr or 'HTTP GET error' in stderr:
+            return "error: data not available for the requested period. The dataset may not cover this range."
+        return None
+
+    def run(self, sql):
+        proc = subprocess.run(self.cmd + ["-c", sql], text=True,
+                              capture_output=True, env=self.env)
+        if proc.returncode == 0:
+            print(proc.stdout, end="")
+            return 0
+        msg = self._friendly_error(proc.stderr)
+        if msg:
+            print(msg, file=sys.stderr)
+        else:
+            print(proc.stderr, end="", file=sys.stderr)
+        return 1
+
+    def run_trying(self, sqls):
+        """Try each SQL in order; return on first success or first non-data error."""
+        for sql in sqls:
+            proc = subprocess.run(self.cmd + ["-c", sql], text=True,
+                                  capture_output=True, env=self.env)
+            if proc.returncode == 0:
+                print(proc.stdout, end="")
+                return 0
+            if not self._DATA_ERRORS.search(proc.stderr):
+                # Real error (syntax, etc.) — don't try fallbacks
+                print(proc.stderr, end="", file=sys.stderr)
+                return 1
+        # All attempts failed with data errors
+        print(self._friendly_error(proc.stderr) or proc.stderr,
+              file=sys.stderr)
+        return 1
+
+    def interactive(self, init_sql):
+        print(f"🔶 Interactive DuckDB — views: hn, hn_today, hn_2006..hn_{datetime.now(timezone.utc).year}")
+        print('   "by" is reserved — always quote it.  .quit to exit\n')
+        return subprocess.run(
+            ["duckdb", "-box", "-init", "/dev/stdin"],
+            input=init_sql, text=True,
+        ).returncode
+
+
+db = None  # set in main() after parsing args
+
+
+# ── Commands ──────────────────────────────────────────────────────────
+
+def cmd_top(args):
+    paths = source_for_hours(args.hours)
+
+    def make_sql(src):
+        return f"""\
+SELECT id, substr(title,1,90) AS title, strftime(time,'%m-%d %H:%M') AS posted,
+       score, descendants AS comments, "by" AS author
+FROM {src}
+WHERE type=1 AND title!='' AND time >= now() - INTERVAL '{args.hours} hours'
+ORDER BY (score + coalesce(descendants,0)) DESC
+LIMIT {args.limit};"""
+
+    full = source_expr(paths)
+    fallback = source_expr(paths[:-1]) if len(paths) > 1 else full
+    db.run_trying([make_sql(full), make_sql(fallback)])
+
+
+def cmd_view(args):
+    now = datetime.now(timezone.utc)
+    src = yearly_source(args.year or now.year)
+    order = "posted ASC" if args.sort == "time" else "score DESC"
+
+    db.run(f"""\
+SELECT text, posted, score, author FROM (
+    SELECT 0 AS _o,
+           substr(title || CASE WHEN url!='' THEN '  ' || url ELSE '' END, 1, 200) AS text,
+           strftime(time,'%m-%d %H:%M') AS posted, score, "by" AS author
+    FROM {src} WHERE id={args.id}
+    UNION ALL
+    SELECT 1 AS _o,
+           substr({STRIP_HTML}, 1, 160) AS text,
+           strftime(time,'%m-%d %H:%M') AS posted, score, "by" AS author
+    FROM {src} WHERE parent={args.id} AND type=2
+           AND dead=0 AND deleted=0 AND text!='' AND text NOT LIKE '%[dead]%'
+) ORDER BY _o, {order}
+LIMIT {args.limit + 1};""")
+
+
+def cmd_trend(args):
+    src = yearly_source(args.year)
+    if args.keyword:
+        _trend_keyword(src, args)
+    else:
+        _trend_topics(src, args)
+
+
+def _trend_keyword(src, args):
+    kw = args.keyword.lower().replace("'", "''")
+    g = ("strftime(time,'%Y-%m')", "month") if args.period == "monthly" \
+        else ("extract(year FROM time)::INT", "year")
+
+    db.run(f"""\
+SELECT {g[0]} AS "{g[1]}", count(*) AS stories,
+       round(avg(score),1) AS avg_score, coalesce(sum(descendants),0) AS total_comments
+FROM {src}
+WHERE type=1 AND lower(title) LIKE '%{kw}%'
+GROUP BY "{g[1]}" ORDER BY "{g[1]}";""")
+
+
+def _trend_topics(src, args):
+    tc = topic_case_expr()
+    if args.period == "monthly" and args.year:
+        db.run(f"""\
+SELECT strftime(time,'%Y-%m') AS month, topic, count(*) AS stories
+FROM (SELECT time, {tc} AS topic FROM {src} WHERE type=1 AND title!='')
+WHERE topic IS NOT NULL
+GROUP BY month, topic ORDER BY month, stories DESC;""")
+    else:
+        db.run(f"""\
+SELECT topic, count(*) AS stories
+FROM (SELECT {tc} AS topic FROM {src} WHERE type=1 AND title!='')
+WHERE topic IS NOT NULL
+GROUP BY topic ORDER BY stories DESC;""")
+
+
+def cmd_sql(args):
+    if args.sql:
+        return db.run(expand_aliases(args.sql))
+
+    now = datetime.now(timezone.utc)
+    views = [f"CREATE OR REPLACE VIEW hn       AS SELECT * FROM {_parquet('data/*/*.parquet')}",
+             f"CREATE OR REPLACE VIEW hn_today AS SELECT * FROM {_parquet('today/*/*/*/*.parquet')}"]
+    for y in range(2006, now.year + 1):
+        views.append(f"CREATE OR REPLACE VIEW hn_{y} AS SELECT * FROM {_parquet(f'data/{y}/*.parquet')}")
+    return db.interactive(";\n".join(views) + ";\n")
+
+
+# ── CLI ───────────────────────────────────────────────────────────────
+
+SCHEMA = """\
+    schema:
+      id          uint32       unique item ID
+      deleted     uint8        1=deleted, 0=normal
+      type        int8         1=story 2=comment 3=poll 4=pollopt 5=job
+      "by"        varchar      author (reserved word — must quote)
+      time        timestamptz  created time (displays in local tz)
+      text        varchar      HTML body
+      dead        uint8        1=flagged/killed, 0=normal
+      parent      uint32       parent item ID (comments)
+      poll        uint32       associated poll ID (pollopts)
+      kids        uint32[]     child item IDs
+      url         varchar      external link (stories)
+      score       int32        upvotes - downvotes
+      title       varchar      title (stories, jobs, polls)
+      parts       uint32[]     poll option IDs
+      descendants int32        total comments in thread
+      words       varchar[]    tokenized title+text"""
+
+VIEWS = """\
+    sql views:
+      hn          all data (~47M rows, 2006-present)
+      hn_today    today's 5-min live blocks
+      hn_YYYY     specific year, e.g. hn_2025"""
+
+EXAMPLES = """\
+    examples:
+      hn top                          # last 24h
+      hn top -n 10 -t 48              # last 48h, top 10
+      hn 47438723                     # view post + comments
+      hn 47438723 -s time -n 50       # comments by time
+      hn --csv top -n 10 > out.csv    # CSV output
+      hn trend                        # predefined topic overview
+      hn trend -y 2025 -p monthly     # monthly breakdown
+      hn trend rust                   # track "rust" by year
+      hn sql "SELECT count(*) FROM hn_2025"
+      hn sql                          # interactive DuckDB shell"""
+
+TOPIC_HELP = "\n      ".join(f"{t:12s} {kws}" for t, kws in TOPICS.items())
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="hn",
+        description="🔶 Hacker News Explorer — query the full HN archive via DuckDB",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"{SCHEMA}\n\n{VIEWS}\n\n{EXAMPLES}",
+    )
+    parser.add_argument("--csv", action="store_true", help="Output in CSV format")
+    sub = parser.add_subparsers(dest="command")
+
+    p = sub.add_parser("top", help="🔥 Recent top posts (score + comments)")
+    p.add_argument("-n", "--limit", type=int, default=20)
+    p.add_argument("-t", "--hours", type=int, default=24, help="hours (default: 24)")
+
+    p = sub.add_parser("trend", help="📊 Topic trends / keyword tracking",
+                       formatter_class=argparse.RawDescriptionHelpFormatter,
+                       epilog=textwrap.dedent(f"""\
+        Without keyword → predefined topic counts (title LIKE matching).
+        With keyword    → track over time with avg_score & comments.
+
+        Predefined topics (not from data source — local keyword rules):
+          {TOPIC_HELP}
+
+        Caveats: pure LIKE match, no NLP; first-match wins; coverage incomplete.
+        """))
+    p.add_argument("keyword", nargs="?", default=None, help="keyword (omit for topics)")
+    p.add_argument("-y", "--year", type=int, default=None)
+    p.add_argument("-p", "--period", choices=["monthly", "yearly"], default="yearly")
+
+    p = sub.add_parser("sql", help="⚡ Raw SQL / interactive shell",
+                       formatter_class=argparse.RawDescriptionHelpFormatter,
+                       epilog=f"{VIEWS}\n\n{SCHEMA}")
+    p.add_argument("sql", nargs="?", default=None, help="SQL (omit for interactive)")
+
+    # hn <id> → hn view <id>
+    for i, arg in enumerate(sys.argv[1:], 1):
+        if arg.startswith("-"):
+            continue
+        if arg.isdigit():
+            sys.argv.insert(i, "view")
+        break
+
+    p = sub.add_parser("view", help="💬 View post and its comments")
+    p.add_argument("id", type=int, help="Post ID")
+    p.add_argument("-n", "--limit", type=int, default=20)
+    p.add_argument("-s", "--sort", choices=["score", "time"], default="score",
+                   help="Sort comments by score (default) or time")
+    p.add_argument("-y", "--year", type=int, default=None,
+                   help="Year to search (default: current year)")
+
+    args = parser.parse_args()
+    if not args.command:
+        parser.print_help()
+        sys.exit(0)
+
+    if not shutil.which("duckdb"):
+        print("error: duckdb not found. Install it: brew install duckdb", file=sys.stderr)
+        sys.exit(1)
+
+    global db
+    db = DuckDB(fmt="-csv" if args.csv else "-box")
+
+    try:
+        sys.exit({"top": cmd_top, "trend": cmd_trend, "sql": cmd_sql,
+                  "view": cmd_view}[args.command](args) or 0)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
